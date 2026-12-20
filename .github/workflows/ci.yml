@@ -1,14 +1,18 @@
-name: CI
+name: CI/CD
 
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
   lint:
@@ -31,9 +35,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      # tsc alone fails on a clean checkout: Next generates ambient route
-      # types (e.g. LayoutProps) into .next/types on dev/build/typegen, and
-      # they don't exist until something creates them.
+      # Next generates ambient route types into .next/types on typegen/build.
       - run: npx next typegen
       - run: npx tsc --noEmit
 
@@ -48,125 +50,62 @@ jobs:
       - run: npm ci
       - run: npm test
 
-  docker-build-and-scan:
+  docker-build-and-push:
     runs-on: ubuntu-latest
     needs: [lint, typecheck, test]
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Compute image tag
+        id: meta
+        run: |
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          echo "image=ghcr.io/${REPO_LOWER}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
       - name: Build image
-        run: docker build -t snapshare:${{ github.sha }} .
+        run: docker build -t "${{ steps.meta.outputs.image }}" .
+
       - name: Scan image with Trivy
-        # Pinned by commit SHA, not a tag: this action's tags (0.0.1-0.34.2)
-        # were compromised in a March 2026 supply-chain attack that injected
-        # a credential stealer. v0.36.0 is confirmed clean.
+        # Pinned by commit SHA (v0.36.0) to avoid floating-tag supply-chain risk.
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: snapshare:${{ github.sha }}
+          image-ref: ${{ steps.meta.outputs.image }}
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: "1"
 
+      - name: Log in to GHCR and push image
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "${{ steps.meta.outputs.image }}"
+
   deploy:
     runs-on: ubuntu-latest
-    needs: docker-build-and-scan
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [docker-build-and-push]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     env:
-      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+      IMAGE: ${{ needs.docker-build-and-push.outputs.image }}
+      NAMESPACE: eribert-snapshare
     steps:
       - uses: actions/checkout@v7
-      - name: Install Vercel CLI
-        run: npm install --global vercel@latest
-      - name: Pull Vercel environment
-        # --debug is temporary: "Could not retrieve Project Settings" is a
-        # known-misleading Vercel CLI message that actually masks a 403 from
-        # the API (vercel/vercel#10874) — this surfaces the real response so
-        # we can see which permission is actually missing, then comes out.
-        run: vercel pull --yes --environment=production --token="$VERCEL_TOKEN" --debug
-      - name: Build project artifacts
-        # VERCEL=1 explicitly, not relied-on-implicitly: next.config.ts reads
-        # it to decide whether to skip `output: standalone` (that's only for
-        # the self-hosted Docker build; Vercel's own builder breaks if it's
-        # also set). Setting it ourselves removes any doubt about whether
-        # `vercel build` forwards it the same way Vercel's hosted builds do.
-        run: vercel build --prod --token="$VERCEL_TOKEN"
-        env:
-          VERCEL: "1"
-      - name: Deploy to Vercel
-        run: vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN"
 
-  release-please:
-    runs-on: ubuntu-latest
-    needs: docker-build-and-scan
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    # contents: write to open/update the release PR and, once it's merged,
-    # create the tag and GitHub Release; pull-requests: write for the PR
-    # itself. Unlike the old semantic-release job, this never pushes
-    # straight to main — main's branch protection requires changes to land
-    # through a PR, and the release PR merge is what actually cuts a
-    # release.
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      # Pinned by commit SHA, not a tag — same rationale as the Trivy action
-      # above: a floating major-version tag with contents/PR write access is
-      # exactly the shape of the supply-chain attack that hit Trivy's tags.
-      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
-        with:
-          # Must be a real token, not secrets.GITHUB_TOKEN: GitHub doesn't
-          # trigger other workflow runs for pushes/PRs authored by the
-          # default token (anti-recursion guard), so the release PR this
-          # action opens would never get the lint/typecheck/test/
-          # docker-build-and-scan checks main's branch protection requires,
-          # and could never be merged. RELEASE_PLEASE_TOKEN is a
-          # repo-scoped PAT for exactly this.
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
-
-  preview-deploy:
-    runs-on: ubuntu-latest
-    needs: docker-build-and-scan
-    if: github.event_name == 'pull_request'
-    # Needed for the PR-comment step (github.rest.issues.createComment);
-    # without an explicit grant this job inherits whatever the repo/org
-    # default GITHUB_TOKEN permissions are, which can be read-only.
-    permissions:
-      pull-requests: write
-    env:
-      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
-      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Vercel CLI
-        run: npm install --global vercel@latest
-      - name: Pull Vercel environment
-        # --debug is temporary: see the same note in the deploy job.
-        run: vercel pull --yes --environment=preview --token="$VERCEL_TOKEN" --debug
-      - name: Build project artifacts
-        run: vercel build --token="$VERCEL_TOKEN"
-        env:
-          VERCEL: "1"
-      - name: Deploy preview to Vercel
-        id: deploy
+      - name: Configure kubectl
         run: |
-          url=$(vercel deploy --prebuilt --token="$VERCEL_TOKEN")
-          {
-            echo "preview_url<<EOF"
-            echo "$url"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-      - name: Comment preview URL on PR
-        uses: actions/github-script@v9
-        env:
-          PREVIEW_URL: ${{ steps.deploy.outputs.preview_url }}
-        with:
-          script: |
-            github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: `Preview deployment: ${process.env.PREVIEW_URL}`
-            })
+          mkdir -p "${HOME}/.kube"
+          printf '%s' "${{ secrets.KUBECONFIG_SNAPSHARE_B64 }}" | base64 -d > "${HOME}/.kube/config"
+          chmod 600 "${HOME}/.kube/config"
+
+      - name: Render and apply Kubernetes manifests
+        run: |
+          mkdir -p /tmp/k8s
+          cp deploy/k8s/*.yaml /tmp/k8s/
+          sed -i "s|__IMAGE__|${IMAGE}|g" /tmp/k8s/deployment.yaml
+          kubectl apply -n "${NAMESPACE}" -f /tmp/k8s/
+          kubectl rollout status deployment/snapshare -n "${NAMESPACE}" --timeout=180s
