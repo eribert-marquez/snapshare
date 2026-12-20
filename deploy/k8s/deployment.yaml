@@ -28,6 +28,8 @@ spec:
           labelSelector:
             matchLabels:
               app: snapshare
+          matchLabelKeys:
+            - pod-template-hash
       securityContext:
         runAsNonRoot: true
         runAsUser: 1001
